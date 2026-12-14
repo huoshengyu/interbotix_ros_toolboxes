@@ -61,6 +61,8 @@ class XSHardwareInterface : public hardware_interface::SystemInterface
 public:
   RCLCPP_SHARED_PTR_DEFINITIONS(XSHardwareInterface)
 
+  ~XSHardwareInterface() override;
+
   /// @brief Initializes the XSHardwareInterface.
   CallbackReturn on_init(const hardware_interface::HardwareInfo & info) override;
 
@@ -70,11 +72,14 @@ public:
   /// @brief Exports all command interfaces for the XSHardwareInterface.
   std::vector<hardware_interface::CommandInterface> export_command_interfaces() override;
 
-  /// @brief Start this
-  CallbackReturn start();
+  /// @brief Activate hardware interface.
+  CallbackReturn on_activate(const rclcpp_lifecycle::State & previous_state) override;
 
-  /// @brief Stop this
-  CallbackReturn stop();
+  /// @brief Deactivate hardware interface.
+  CallbackReturn on_deactivate(const rclcpp_lifecycle::State & previous_state) override;
+
+  /// @brief Cleanup hardware interface.
+  CallbackReturn on_cleanup(const rclcpp_lifecycle::State & previous_state) override;
 
   /// @brief Read data, updates joint_position vector from the joint_states
   return_type read(const rclcpp::Time &, const rclcpp::Duration &) override;
@@ -114,6 +119,8 @@ protected:
 
   /// @brief Function allowing the executor to spin in another thread
   void executor_cb();
+
+  void stop_executor_thread();
 
   // Thread the executor_cb function runs in
   std::thread update_thread;

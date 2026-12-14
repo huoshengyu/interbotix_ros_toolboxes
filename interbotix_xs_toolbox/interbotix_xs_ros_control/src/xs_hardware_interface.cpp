@@ -28,6 +28,7 @@
 
 #include <interbotix_xs_ros_control/xs_hardware_interface.hpp>
 
+#include <chrono>
 #include <limits>
 #include <memory>
 #include <string>
@@ -35,6 +36,21 @@
 
 namespace interbotix_xs_ros_control
 {
+
+XSHardwareInterface::~XSHardwareInterface()
+{
+  stop_executor_thread();
+}
+
+void XSHardwareInterface::stop_executor_thread()
+{
+  if (executor) {
+    executor->cancel();
+  }
+  if (update_thread.joinable()) {
+    update_thread.join();
+  }
+}
 
 CallbackReturn XSHardwareInterface::on_init(const hardware_interface::HardwareInfo & info)
 {
@@ -101,19 +117,34 @@ CallbackReturn XSHardwareInterface::on_init(const hardware_interface::HardwareIn
   // create thread that spins the executor for the pubs, subs, and services
   update_thread = std::thread(&XSHardwareInterface::executor_cb, this);
 
-  while (joint_states.position.size() == 0 && rclcpp::ok()) {
+  const auto wait_deadline = std::chrono::steady_clock::now() + 5s;
+  while (rclcpp::ok()) {
+    {
+      std::lock_guard<std::mutex> lck(joint_state_mtx_);
+      if (!joint_states.position.empty()) {
+        break;
+      }
+    }
+    if (std::chrono::steady_clock::now() >= wait_deadline) {
+      RCLCPP_ERROR(nh->get_logger(), "Timed out waiting for joint states in on_init.");
+      stop_executor_thread();
+      return CallbackReturn::ERROR;
+    }
     RCLCPP_INFO_ONCE(nh->get_logger(), "Waiting for joint states...");
+    std::this_thread::sleep_for(10ms);
   }
 
   RCLCPP_INFO(nh->get_logger(), "Joint states received.");
 
-  // Initialize the joint_position_commands vector to the current joint states
-  for (size_t i{0}; i < num_joints; i++) {
-    joint_position_commands.at(i) = joint_states.position.at(joint_state_indices.at(i));
-    joint_commands_prev.at(i) = joint_position_commands.at(i);
+  {
+    std::lock_guard<std::mutex> lck(joint_state_mtx_);
+    for (size_t i{0}; i < num_joints; i++) {
+      joint_position_commands.at(i) = joint_states.position.at(joint_state_indices.at(i));
+      joint_commands_prev.at(i) = joint_position_commands.at(i);
+    }
+    joint_commands_prev.resize(num_joints);
+    gripper_cmd_prev = joint_states.position.at(joint_state_indices.back()) * 2;
   }
-  joint_commands_prev.resize(num_joints);
-  gripper_cmd_prev = joint_states.position.at(joint_state_indices.back()) * 2;
 
   // Command robot to its sleep position to push it within its limits
   //  Until joint_limits_interface is merged into ros2_control repo
@@ -125,6 +156,8 @@ CallbackReturn XSHardwareInterface::on_init(const hardware_interface::HardwareIn
 
   joint_position_commands.resize(info_.joints.size(), std::numeric_limits<double>::quiet_NaN());
   joint_positions.resize(info_.joints.size(), std::numeric_limits<double>::quiet_NaN());
+  joint_velocities.resize(info_.joints.size(), 0.0);
+  joint_efforts.resize(info_.joints.size(), 0.0);
   for (const hardware_interface::ComponentInfo & joint : info_.joints) {
     if (joint.command_interfaces.size() != 1) {
       RCLCPP_ERROR(
@@ -150,14 +183,23 @@ void XSHardwareInterface::executor_cb()
   executor->spin();
 }
 
-CallbackReturn XSHardwareInterface::start()
+CallbackReturn XSHardwareInterface::on_activate(const rclcpp_lifecycle::State &)
 {
+  if (!update_thread.joinable() && executor) {
+    update_thread = std::thread(&XSHardwareInterface::executor_cb, this);
+  }
   return CallbackReturn::SUCCESS;
 }
 
-CallbackReturn XSHardwareInterface::stop()
+CallbackReturn XSHardwareInterface::on_deactivate(const rclcpp_lifecycle::State &)
 {
-  update_thread.join();  // make sure to join update thread before stopping
+  stop_executor_thread();
+  return CallbackReturn::SUCCESS;
+}
+
+CallbackReturn XSHardwareInterface::on_cleanup(const rclcpp_lifecycle::State &)
+{
+  stop_executor_thread();
   return CallbackReturn::SUCCESS;
 }
 
@@ -194,8 +236,27 @@ std::vector<hardware_interface::CommandInterface> XSHardwareInterface::export_co
 return_type XSHardwareInterface::read(const rclcpp::Time &, const rclcpp::Duration &)
 {
   std::lock_guard<std::mutex> lck(joint_state_mtx_);
-  for (size_t i = 0; i < num_joints; i++) {
-    joint_positions.at(i) = joint_states.position.at(joint_state_indices.at(i));
+  if (joint_states.position.empty()) {
+    return return_type::OK;
+  }
+  for (size_t i = 0; i < num_joints && i < joint_state_indices.size(); i++) {
+    const size_t idx = static_cast<size_t>(joint_state_indices.at(i));
+    if (idx < joint_states.position.size()) {
+      joint_positions.at(i) = joint_states.position.at(idx);
+    }
+    if (idx < joint_states.velocity.size() && i < joint_velocities.size()) {
+      joint_velocities.at(i) = joint_states.velocity.at(idx);
+    }
+  }
+  // Populate gripper single-finger state (inverse of write()'s * 2 symmetric width command).
+  if (joint_state_indices.size() > num_joints && joint_positions.size() > num_joints) {
+    const size_t grip_idx = static_cast<size_t>(joint_state_indices.back());
+    if (grip_idx < joint_states.position.size()) {
+      joint_positions.back() = joint_states.position.at(grip_idx) * 0.5;
+    }
+    if (grip_idx < joint_states.velocity.size() && joint_velocities.size() > num_joints) {
+      joint_velocities.back() = joint_states.velocity.at(grip_idx) * 0.5;
+    }
   }
   return return_type::OK;
 }
