@@ -143,10 +143,7 @@ protected:
   // Client for the /get_robot_info service
   rclcpp::Client<interbotix_xs_msgs::srv::RobotInfo>::SharedPtr srv_robot_info;
 
-  // Parameters from the ros2_control tag
-  HardwareInfo info_;
-
-  // Name of the arm group, populated by the info_ HardwareInfo
+  // Name of the arm group, populated by SystemInterface::info_
   std::string group_name;
 
   // Name of the gripper joint, populated by the info_ HardwareInfo

@@ -54,7 +54,9 @@ void XSHardwareInterface::stop_executor_thread()
 
 CallbackReturn XSHardwareInterface::on_init(const hardware_interface::HardwareInfo & info)
 {
-  info_ = info;
+  if (hardware_interface::SystemInterface::on_init(info) != CallbackReturn::SUCCESS) {
+    return CallbackReturn::ERROR;
+  }
 
   nh = std::make_shared<rclcpp::Node>("xs_hardware_interface");
   executor = std::make_shared<rclcpp::executors::MultiThreadedExecutor>();
@@ -97,8 +99,17 @@ CallbackReturn XSHardwareInterface::on_init(const hardware_interface::HardwareIn
   gripper_info_srv->name = gripper_name;
   auto group_future = srv_robot_info->async_send_request(group_info_srv);
   auto gripper_future = srv_robot_info->async_send_request(gripper_info_srv);
-  executor->spin_until_future_complete(group_future);
-  executor->spin_until_future_complete(gripper_future);
+  if (
+    executor->spin_until_future_complete(group_future, 5s) !=
+    rclcpp::FutureReturnCode::SUCCESS ||
+    executor->spin_until_future_complete(gripper_future, 5s) !=
+    rclcpp::FutureReturnCode::SUCCESS)
+  {
+    RCLCPP_FATAL(
+      nh->get_logger(),
+      "Timed out waiting for get_robot_info service response.");
+    return CallbackReturn::ERROR;
+  }
   auto group_res = group_future.get();
   num_joints = group_res->num_joints;
   joint_state_indices = group_res->joint_state_indices;
@@ -136,6 +147,11 @@ CallbackReturn XSHardwareInterface::on_init(const hardware_interface::HardwareIn
 
   RCLCPP_INFO(nh->get_logger(), "Joint states received.");
 
+  joint_position_commands.resize(info_.joints.size(), 0.0);
+  joint_positions.resize(info_.joints.size(), 0.0);
+  joint_velocities.resize(info_.joints.size(), 0.0);
+  joint_efforts.resize(info_.joints.size(), 0.0);
+
   {
     std::lock_guard<std::mutex> lck(joint_state_mtx_);
     for (size_t i{0}; i < num_joints; i++) {
@@ -143,7 +159,14 @@ CallbackReturn XSHardwareInterface::on_init(const hardware_interface::HardwareIn
       joint_commands_prev.at(i) = joint_position_commands.at(i);
     }
     joint_commands_prev.resize(num_joints);
-    gripper_cmd_prev = joint_states.position.at(joint_state_indices.back()) * 2;
+    if (joint_state_indices.size() > num_joints && joint_position_commands.size() > num_joints) {
+      const size_t grip_idx = static_cast<size_t>(joint_state_indices.back());
+      if (grip_idx < joint_states.position.size()) {
+        joint_position_commands.back() = joint_states.position.at(grip_idx);
+        joint_positions.back() = joint_states.position.at(grip_idx);
+        gripper_cmd_prev = joint_position_commands.back() * 2.0;
+      }
+    }
   }
 
   // Command robot to its sleep position to push it within its limits
@@ -154,16 +177,13 @@ CallbackReturn XSHardwareInterface::on_init(const hardware_interface::HardwareIn
   group_cmd.cmd = group_res->joint_sleep_positions;
   pub_group->publish(group_cmd);
 
-  joint_position_commands.resize(info_.joints.size(), std::numeric_limits<double>::quiet_NaN());
-  joint_positions.resize(info_.joints.size(), std::numeric_limits<double>::quiet_NaN());
-  joint_velocities.resize(info_.joints.size(), 0.0);
-  joint_efforts.resize(info_.joints.size(), 0.0);
   for (const hardware_interface::ComponentInfo & joint : info_.joints) {
     if (joint.command_interfaces.size() != 1) {
       RCLCPP_ERROR(
         nh->get_logger(),
         "Joint '%s' has %d command interfaces found. 1 expected.",
         joint.name.c_str(), static_cast<int>(joint.command_interfaces.size()));
+      stop_executor_thread();
       return CallbackReturn::ERROR;
     }
 
@@ -172,6 +192,7 @@ CallbackReturn XSHardwareInterface::on_init(const hardware_interface::HardwareIn
         nh->get_logger(), "Joint '%s' have %s command interfaces found. '%s' expected.",
         joint.name.c_str(), joint.command_interfaces[0].name.c_str(),
         hardware_interface::HW_IF_POSITION);
+      stop_executor_thread();
       return CallbackReturn::ERROR;
     }
   }
@@ -248,14 +269,14 @@ return_type XSHardwareInterface::read(const rclcpp::Time &, const rclcpp::Durati
       joint_velocities.at(i) = joint_states.velocity.at(idx);
     }
   }
-  // Populate gripper single-finger state (inverse of write()'s * 2 symmetric width command).
+  // Populate single-finger state (xs_sdk publishes left_finger; write() scales * 2).
   if (joint_state_indices.size() > num_joints && joint_positions.size() > num_joints) {
     const size_t grip_idx = static_cast<size_t>(joint_state_indices.back());
     if (grip_idx < joint_states.position.size()) {
-      joint_positions.back() = joint_states.position.at(grip_idx) * 0.5;
+      joint_positions.back() = joint_states.position.at(grip_idx);
     }
     if (grip_idx < joint_states.velocity.size() && joint_velocities.size() > num_joints) {
-      joint_velocities.back() = joint_states.velocity.at(grip_idx) * 0.5;
+      joint_velocities.back() = joint_states.velocity.at(grip_idx);
     }
   }
   return return_type::OK;
